@@ -158,7 +158,7 @@ def odds_for(api, f, cls, books, log=print):
     except RuntimeError as e:
         if " 404" in str(e) or "NOT_FOUND" in str(e):
             return None                                   # no odds recorded for this match at all
-        if "pinnacle" in books and len(books) > 1:
+        if "pinnacle" in books and len(books) > 1 and "RESTRICTED_ACCESS" not in str(e):
             log(f"[odds] {fid}: {str(e)[:120]} -> retry with pinnacle only")
             js = api.get("/v4/historical-odds", fixtureId=fid, bookmakers="pinnacle")
             books = ["pinnacle"]
@@ -281,10 +281,19 @@ def run(inspect=False, log=print):
     if env("ESPN_ODDS", "1") != "0":       # free second source: ESPN scoreboard odds (DraftKings / bet365)
         try:
             est = EO.record(DATA, EO.fetch(days=int(hours // 24) + 1, log=log))
-            known = [(f.get("participant1Name"), f.get("participant2Name"), ts(f.get("startTime")) or 0) for f in fxs]
-            dup = lambda e: any(abs(e["start"] - t) < 4 * 3600 and T.same_team(e["home"], h) and T.same_team(e["away"], a)
-                                for h, a, t in known)
-            extra = EO.fixtures(est, hours, skip=dup)
+            # since Dec 2026 OddsPapi's free plan serves odds only for finished matches: for upcoming ones the
+            # ESPN prices (DraftKings open + current, recorded every run) are attached to the OddsPapi fixture
+            same = lambda e, f: (abs(e["start"] - (ts(f.get("startTime")) or 0)) < 4 * 3600
+                                 and T.same_team(e["home"], f.get("participant1Name") or "")
+                                 and T.same_team(e["away"], f.get("participant2Name") or ""))
+            att = 0
+            for f in fxs:
+                e = next((e for e in est.values() if same(e, f)), None)
+                if e:
+                    f["_espn"] = EO.compact(e)
+                    att += 1
+            log(f"[espn] ESPN odds found for {att} of {len(fxs)} OddsPapi fixtures")
+            extra = EO.fixtures(est, hours, skip=lambda e: any(same(e, f) for f in fxs))
             log(f"[espn] {len(extra)} matches added that OddsPapi did not list")
             fxs = sorted(fxs + extra, key=lambda f: f.get("startTime") or "")
         except Exception as e:             # noqa: BLE001  never lose the board because of the second source
@@ -294,13 +303,20 @@ def run(inspect=False, log=print):
         log("[inspect] first fixture: " + json.dumps(fxs[0], ensure_ascii=False)[:800])
     now = time.time()
     cards, no_odds = [], 0
+    restricted = False
     for i, f in enumerate(fxs[:max_fx]):
         comp = f.get("_comp")
-        if comp is None and time.time() - t0 < budget:
+        if comp is None and not restricted and time.time() - t0 < budget:
             try:
                 comp = odds_for(api, f, m["markets"], books, log)
             except RuntimeError as e:
-                log(f"[odds] {f.get('fixtureId')}: {str(e)[:160]}")
+                if "RESTRICTED_ACCESS" in str(e):
+                    restricted = True          # the plan refuses odds before kick-off: stop asking this run
+                    log("[odds] OddsPapi refuses odds for upcoming matches on this plan; using ESPN odds")
+                else:
+                    log(f"[odds] {f.get('fixtureId')}: {str(e)[:160]}")
+        if not comp and f.get("_espn"):
+            comp = f["_espn"]
             if inspect and i == 0:
                 log(f"[inspect] compacted odds books={list((comp or {}).keys())} "
                     f"kinds={ {b: {k: len(v) for k, v in d.items()} for b, d in (comp or {}).items()} }")
